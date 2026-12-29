@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "private": false,
-  "repository": { "type": "git", "url": "git+https://github.com/aon082910/throttlearr.git" },
+  "repository": { "type": "git", "url": "git+https://github.com/AllorNothingHQ/throttlearr.git" },
   "engines": { "node": ">=24.7" },
   "scripts": {
     "start": "node src/index.js",
