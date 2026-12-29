@@ -10,7 +10,7 @@ Why you'd want it:
 
 It doesn't download, search for or provide any content. It only controls the pace of work between your apps and your download client.
 
-Image: [allornothing/throttlearr](https://hub.docker.com/r/allornothing/throttlearr) · Source: [aon082910/throttlearr](https://github.com/aon082910/throttlearr)
+Image: [allornothing/throttlearr](https://hub.docker.com/r/allornothing/throttlearr) · Source: [AllorNothingHQ/throttlearr](https://github.com/AllorNothingHQ/throttlearr)
 
 ## Install
 
@@ -157,4 +157,4 @@ duplicate jobs are removed. Bad names and already-have-file jobs always wait for
 
 ## Help
 
-[Open an issue](https://github.com/aon082910/throttlearr/issues). MIT licensed.
+[Open an issue](https://github.com/AllorNothingHQ/throttlearr/issues). MIT licensed.
