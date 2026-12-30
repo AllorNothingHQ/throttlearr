@@ -1,7 +1,7 @@
 # aon-signin (vendored)
 
-Copy of the Node module from the private repo `AllorNothingHQ/aon-signin`, AoN Sign-In Spec 2.1.0
-(tag `v2.1.1`, commit `ec4d2af`). Files: `node/*.js` (not `package.json`) and
+Copy of the Node module from the private repo `AllorNothingHQ/aon-signin`, AoN Sign-In Spec 2.2.0
+(tag `v2.2.0`, commit `5ecbb8d`). Files: `node/*.js` (not `package.json`) and
 `conformance/cases.json` (as `testdata/cases.json`). Copy the module and `cases.json` in again
 together: the tests fail on a `cases.json` from another version.
 
@@ -22,4 +22,6 @@ Node floor: `crypto.argon2` arrived in Node 24.7.0 (checked: `node:24.6-alpine` 
 
 Not vendored from 2.1.0: `sso.js`, `seal.js`, `sso.test.js` (Throttlearr has one account, no single sign-on and no
 second step). The one change a copy gets from 2.1.0 is the address cap in `limit.js` (S-RATE-4): 50 failed sign-ins
-from one address in 15 minutes block that address. Behind a proxy, set `TRUSTED_PROXIES` (see the root README).
+from one address in 15 minutes block that address. Behind a proxy, set `TRUSTED_PROXIES` (see the root README). From 2.2.0 it gets `attempt` in
+`limit.js` (S-RATE-5), which `Auth.#counted` in `src/auth.js` uses, and the 2.1.3 fix for a repeated
+`X-Forwarded-For` header in `net.js`.
