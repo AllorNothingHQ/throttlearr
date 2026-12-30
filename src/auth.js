@@ -14,6 +14,8 @@ export const DEFAULT_USER = "aon0829";
 const LEGACY_LOGIN_FILE = "web-login.txt"; // 0.3.3 to 0.15.x wrote the generated password here
 
 const fail = (status, error) => Object.assign(new Error(error), { status });
+/** A wrong password or setup code: the try stays counted (see Auth.#counted). */
+const wrong = (status, error) => Object.assign(fail(status, error), { wrong: true });
 
 /** The name a new (or reset) account gets: AUTH_USERNAME, else aon0829 (S-ACCT-1). */
 export const newAccountName = (cfg) => (cfg.authUsername || "").trim() || DEFAULT_USER;
@@ -166,31 +168,50 @@ export class Auth {
     return sessionCookie(COOKIE, "", this.proxies.isHttps(fromNode(req)), 0);
   }
 
+  /**
+   * S-RATE-5: counts a try before the slow check in `fn`, in the same step that looks whether the key is blocked, so
+   * tries that arrive together cannot all pass. Resolves to null when there were too many tries. Only a `wrong` error
+   * leaves the try counted; any other error (a refused new password, a busy setup, a fault) gives it back.
+   */
+  async #counted(key, fn) {
+    const tried = this.limiter.attempt(key);
+    if (!tried) return null;
+    try {
+      const result = await fn();
+      this.limiter.success(key);
+      return result;
+    } catch (err) {
+      if (!err.wrong) tried.giveBack();
+      throw err;
+    }
+  }
+
   /** Sign-in with user name and password. Resolves to a Set-Cookie value; throws an Error with .status on failure. */
   async signIn(req, username, password) {
     username = String(username ?? "").trim();
     password = String(password ?? "");
     const { client } = this.client(req);
     const key = limitKey(client, username);
-    if (this.limiter.blocked(key)) {
+    const cookie = await this.#counted(key, async () => {
+      const stored = this.store.kvGet("authHash");
+      let ok = false;
+      let needsRehash = false;
+      if (stored && username === this.user) ({ ok, needsRehash } = await verify(password, stored));
+      else await verifyDummy(password); // same time for an unknown user (S-PASS-5)
+      if (!ok) {
+        this.log("signin", `sign-in failed for "${username}" from ${client}: ${stored ? "wrong user or password" : "no password set yet"}`);
+        throw wrong(401, "Wrong user name or password."); // never says which (S-RATE-3)
+      }
+      // Older format or weaker settings: hash again with the current ones (S-PASS-3), unless it changed meanwhile.
+      if (needsRehash && this.store.kvGet("authHash") === stored) this.store.kvSet("authHash", await hashPassword(password));
+      return this.#start(req);
+    });
+    if (!cookie) {
       this.log("signin", `sign-in refused for "${username}" from ${client}: too many tries`);
       throw fail(429, "Too many tries. Wait 15 minutes.");
     }
-    const stored = this.store.kvGet("authHash");
-    let ok = false;
-    let needsRehash = false;
-    if (stored && username === this.user) ({ ok, needsRehash } = await verify(password, stored));
-    else await verifyDummy(password); // same time for an unknown user (S-PASS-5)
-    if (!ok) {
-      this.limiter.fail(key);
-      this.log("signin", `sign-in failed for "${username}" from ${client}: ${stored ? "wrong user or password" : "no password set yet"}`);
-      throw fail(401, "Wrong user name or password."); // never says which (S-RATE-3)
-    }
-    // Older format or weaker settings: hash again with the current ones (S-PASS-3), unless it changed meanwhile.
-    if (needsRehash && this.store.kvGet("authHash") === stored) this.store.kvSet("authHash", await hashPassword(password));
-    this.limiter.success(key);
     this.log("signin", `signed in: "${username}" from ${client}`);
-    return this.#start(req);
+    return cookie;
   }
 
   /** First sign-in with the setup code (S-SETUP-*). Resolves to a Set-Cookie value; throws an Error with .status. */
@@ -205,33 +226,34 @@ export class Auth {
       throw fail(403, "The first sign-in works only from your local network.");
     }
     const key = limitKey(client, user);
-    if (this.limiter.blocked(key)) throw fail(429, "Too many tries. Wait 15 minutes.");
     password = String(password ?? "");
-    let ok;
-    try {
-      ok = await this.setup.use(String(code ?? ""), async () => {
-        if (password !== String(repeat ?? "")) throw fail(400, "The two passwords are not the same.");
-        const bad = checkPolicy(password);
-        if (bad) throw fail(400, `Password: ${bad.message}.`);
-        if (this.cfg.uiPassword && password === this.cfg.uiPassword) {
-          throw fail(400, "Choose a password other than the UI_PASSWORD value, and remove UI_PASSWORD from the container settings."); // S-ACCT-5
-        }
-        const hash = await hashPassword(password);
-        if (this.claimed()) throw fail(409, "The account already has a password. Sign in instead.");
-        this.store.kvSet("authHash", hash);
-      });
-    } catch (err) {
-      if (err instanceof SetupBusyError) throw fail(409, "Another first sign-in is running. Try again.");
-      throw err; // a bad new password keeps the code and is not a wrong try (S-SETUP-9)
-    }
-    if (!ok) {
-      this.limiter.fail(key);
-      this.log("signin", `first sign-in failed for "${user}" from ${client}: wrong setup code`);
-      throw fail(400, "Wrong setup code. It is in the container log; after 5 wrong tries a new one is logged.");
-    }
-    this.limiter.success(key);
+    const cookie = await this.#counted(key, async () => {
+      let ok;
+      try {
+        ok = await this.setup.use(String(code ?? ""), async () => {
+          if (password !== String(repeat ?? "")) throw fail(400, "The two passwords are not the same.");
+          const bad = checkPolicy(password);
+          if (bad) throw fail(400, `Password: ${bad.message}.`);
+          if (this.cfg.uiPassword && password === this.cfg.uiPassword) {
+            throw fail(400, "Choose a password other than the UI_PASSWORD value, and remove UI_PASSWORD from the container settings."); // S-ACCT-5
+          }
+          const hash = await hashPassword(password);
+          if (this.claimed()) throw fail(409, "The account already has a password. Sign in instead.");
+          this.store.kvSet("authHash", hash);
+        });
+      } catch (err) {
+        if (err instanceof SetupBusyError) throw fail(409, "Another first sign-in is running. Try again.");
+        throw err; // a bad new password keeps the code and is not a wrong try (S-SETUP-9)
+      }
+      if (!ok) {
+        this.log("signin", `first sign-in failed for "${user}" from ${client}: wrong setup code`);
+        throw wrong(400, "Wrong setup code. It is in the container log; after 5 wrong tries a new one is logged.");
+      }
+      return this.#start(req);
+    });
+    if (!cookie) throw fail(429, "Too many tries. Wait 15 minutes.");
     this.log("signin", `first sign-in: "${user}" set a password from ${client}`);
-    return this.#start(req);
+    return cookie;
   }
 
   /** Ends the request's session. */
@@ -244,21 +266,22 @@ export class Auth {
   async changePassword(req, s, current, password, repeat) {
     const { client } = this.client(req);
     const key = limitKey(client, s.user);
-    if (this.limiter.blocked(key)) throw fail(429, "Too many tries. Wait 15 minutes.");
-    const stored = this.store.kvGet("authHash");
-    const { ok } = await verify(String(current ?? ""), stored ?? "");
-    if (!ok) {
-      this.limiter.fail(key);
-      this.log("signin", `password change failed for "${s.user}" from ${client}: wrong current password`);
-      throw fail(400, "The current password is wrong.");
-    }
-    password = String(password ?? "");
-    if (password !== String(repeat ?? "")) throw fail(400, "The two new passwords are not the same.");
-    const bad = checkPolicy(password);
-    if (bad) throw fail(400, `New password: ${bad.message}.`);
-    this.store.kvSet("authHash", await hashPassword(password));
-    this.store.sessionsClear(s.hash);
-    this.limiter.success(key);
+    const changed = await this.#counted(key, async () => {
+      const stored = this.store.kvGet("authHash");
+      const { ok } = await verify(String(current ?? ""), stored ?? "");
+      if (!ok) {
+        this.log("signin", `password change failed for "${s.user}" from ${client}: wrong current password`);
+        throw wrong(400, "The current password is wrong.");
+      }
+      password = String(password ?? "");
+      if (password !== String(repeat ?? "")) throw fail(400, "The two new passwords are not the same.");
+      const bad = checkPolicy(password);
+      if (bad) throw fail(400, `New password: ${bad.message}.`);
+      this.store.kvSet("authHash", await hashPassword(password));
+      this.store.sessionsClear(s.hash);
+      return true;
+    });
+    if (!changed) throw fail(429, "Too many tries. Wait 15 minutes.");
     this.log("signin", `password changed for "${s.user}" from ${client}; other sessions ended`);
   }
 }

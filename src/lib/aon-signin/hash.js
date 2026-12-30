@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin node/hash.js, AoN Sign-In Spec 2.1.0 (tag v2.1.1, commit ec4d2af).
+// Vendored from aon082910/aon-signin node/hash.js, AoN Sign-In Spec 2.2.0 (tag v2.2.0, commit 5ecbb8d).
 // Throttlearr change (see README.md here): bcrypt loads from the vendored ./bcrypt.js instead of the
 // bcryptjs package, so the app keeps zero npm dependencies. Everything else is the tag.
 
