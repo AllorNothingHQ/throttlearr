@@ -50,7 +50,7 @@ export async function startFakeSab({ apiKey = "upkey" } = {}) {
       return reply({ status: true, nzo_id: id });
     }
     if (q.mode === "version") return reply({ version: "4.3.3" });
-    if (q.mode === "get_config") return reply({ config: { misc: { complete_dir: "/downloads/complete" } } });
+    if (q.mode === "get_config") return reply(state.config ? { config: state.config } : { config: { misc: { complete_dir: "/downloads/complete" } } });
     reply({ status: false, error: "unsupported in fake" });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));

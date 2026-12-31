@@ -562,3 +562,30 @@ test("held jobs show their place in line, in the web state and as a label the ap
   assert.deepEqual(await post({ action: "release", ids: [high] }), { ok: true, done: 1 });
   assert.equal(g.store.heldCount(), 0);
 });
+
+// SABnzbd's own answer holds its API keys in plain text: anyone with only Throttlearr's key could take over SABnzbd.
+test("get_config never hands out SABnzbd's own keys, and keeps every setting Sonarr and Radarr read", async (t) => {
+  const fake = await startFakeSab();
+  const g = await boot(fake);
+  t.after(async () => { await g.close(); await fake.close(); });
+  // The fields of SabnzbdConfigMisc, SabnzbdCategory and SabnzbdSorter in Sonarr's and Radarr's source.
+  const misc = {
+    complete_dir: "/downloads/complete", tv_categories: ["tv"], enable_tv_sorting: 1, movie_categories: ["movies"], enable_movie_sorting: 0,
+    date_categories: ["tv"], enable_date_sorting: 0, pre_check: 0, history_retention: "30d", history_retention_option: "days-delete", history_retention_number: 30,
+  };
+  const categories = [{ name: "tv", order: 1, pp: "3", script: "None", dir: "tv", newzbin: "", priority: -100 }];
+  const sorters = [{ name: "tv", order: 0, min_size: "50M", multipart_label: "", sort_string: "%sn", sort_cats: ["tv"], sort_type: [1], is_active: 1 }];
+  fake.state.config = {
+    misc: { ...misc, api_key: "SECRET-api", nzb_key: "SECRET-nzb", username: "SECRET-user", password: "SECRET-pass" },
+    categories,
+    sorters,
+    servers: [{ name: "news", username: "SECRET-news", password: "SECRET-newspass" }],
+    rss: [{ name: "feed", uri: ["https://indexer/rss?apikey=SECRET-rss"] }],
+    ntfosd: { some_future_key: "SECRET-other" },
+  };
+  for (const extra of ["", "&section=misc&keyword=api_key", "&output=xml", "&callback=x"]) {
+    const text = await (await fetch(`${g.base}/api?mode=get_config&output=json&apikey=front${extra}`)).text();
+    assert.ok(!text.includes("SECRET"), `${extra || "plain"}: ${text}`);
+  }
+  assert.deepEqual((await api(g.base, { mode: "get_config" })).config, { misc, categories, servers: [], sorters });
+});
