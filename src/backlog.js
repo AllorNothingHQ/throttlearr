@@ -188,7 +188,8 @@ export class Backlog {
    * Remove every job of one kind from the last scan. Jobs the apps track are removed through the app (so it forgets
    * them too): bad names are blocklisted, the rest are not (a duplicate or an upgrade is not a bad release). No new
    * search is started: thousands at once would flood the indexers; the apps' own searches pick the items up later.
-   * Orphans are deleted in SABnzbd directly (no app knows them).
+   * Orphans are deleted in SABnzbd directly (no app knows them), after another look at the apps' queues: an app can be
+   * slow to list a job it just grabbed.
    */
   async remove(kind) {
     if (!KINDS.includes(kind)) throw new Error("unknown kind");
@@ -196,12 +197,17 @@ export class Backlog {
     const s = this.last();
     if (!s || s.error) throw new Error("scan first");
     if (Date.now() - s.at > STALE_MS) throw new Error("the last scan is more than 2 hours old: scan again first");
-    const list = s.jobs[kind];
+    let list = s.jobs[kind];
     this.removing = kind;
     const gone = new Set(); // nzo ids removed, counted per batch the client or app confirmed
     let error = null;
     try {
+      const appIdOf = new Map(this.store.inClient().map((r) => [r.upstream_id, r.id]));
+      const appId = (j) => String(appIdOf.get(j.nzo) ?? j.nzo).toLowerCase(); // the id the app knows the job by
       if (kind === "orphan") {
+        const tracked = new Set();
+        for (const app of this.apps()) for (const x of await appQueue(app, { fetchFn: this.fetchFn })) tracked.add(String(x.downloadId ?? "").toLowerCase());
+        list = list.filter((j) => !tracked.has(appId(j)));
         for (let i = 0; i < list.length; i += 100) {
           const part = list.slice(i, i + 100);
           await this.upstream.call({ mode: "queue", name: "delete", value: part.map((j) => j.nzo).join(","), del_files: "1" }, { timeoutMs: SAB_DELETE_TIMEOUT_MS });
@@ -213,7 +219,6 @@ export class Backlog {
         // a queue of thousands made the app fail the whole batch.
         // The app's queue ids change as it refreshes, so they are read again now, by download id.
         const apps = new Map(this.apps().map((a) => [a.name, a]));
-        const appIdOf = new Map(this.store.inClient().map((r) => [r.upstream_id, r.id]));
         const byApp = new Map();
         for (const j of list) byApp.set(j.app, [...(byApp.get(j.app) ?? []), j]);
         for (const [name, jobs] of byApp) {
@@ -228,7 +233,7 @@ export class Backlog {
           const opts = { fetchFn: this.fetchFn, removeFromClient: false, blocklist: kind === "badName" || kind === "language" || kind === "missing", skipRedownload: kind !== "missing" };
           for (let i = 0; i < jobs.length; i += REMOVE_BATCH) {
             const part = jobs.slice(i, i + REMOVE_BATCH);
-            const ids = part.flatMap((j) => fresh.get(String(appIdOf.get(j.nzo) ?? j.nzo).toLowerCase()) ?? []);
+            const ids = part.flatMap((j) => fresh.get(appId(j)) ?? []);
             if (ids.length) {
               try {
                 await removeFromQueue(app, ids, opts);

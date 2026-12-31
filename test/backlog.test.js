@@ -200,3 +200,26 @@ test("BACKLOG_AUTO=safe: the nightly cleanup keeps a season pack that shares one
   assert.deepEqual(await bl.autoClean(new Date(2026, 11, 5, 4, 10)), {});
   assert.deepEqual(sab.state.queue.map((s) => s.nzo_id), ["n1", "n2"]);
 });
+
+test("Backlog remove orphan: a job an app lists by now is kept; an app that does not answer stops the removal", async (t) => {
+  const sab = await startFakeSab();
+  const store = new Store(mkdtempSync(join(tmpdir(), "thr-bl5-")));
+  t.after(async () => { store.close(); await sab.close(); });
+  for (const [n, name] of [["n1", "Heat.1995.1080p"], ["n2", "Just.Grabbed.2001"], ["n3", "Throttled.2002"], ["n5", "Lost.Job.2001"]]) sab.state.queue.push({ ...slot(n, name), mbleft: "1000" });
+  store.insert({ id: "thr_x", kind: "url", url: "http://x", name: "Throttled.2002", cat: "movies", priority: 0, size: null, state: "held" });
+  store.transition("thr_x", "held", "released", { upstream_id: "n3", in_client: 1 }); // the app knows it by Throttlearr's id
+  const items = [qi(11, "n1", "Heat.1995.1080p", movie(1, "Heat", 1995))];
+  let down = false;
+  const fetchFn = async () => (down ? { ok: false, status: 503 } : { ok: true, status: 200, json: async () => ({ totalRecords: items.length, records: items }) });
+  const bl = new Backlog({ cfg: {}, store, upstream: new Upstream({ url: sab.url, apiKey: sab.apiKey }), apps: () => [radarr], fetchFn });
+  await bl.scan();
+  assert.equal(bl.summary().counts.orphan, 3, "the app is slow to list its new grabs");
+  down = true;
+  await assert.rejects(bl.remove("orphan"), /503/);
+  assert.equal(sab.state.queue.length, 4, "nothing deleted without a fresh look");
+  down = false;
+  items.push(qi(12, "n2", "Just.Grabbed.2001", movie(2, "Just Grabbed", 2001)), qi(13, "thr_x", "Throttled.2002", movie(3, "Throttled", 2002)));
+  assert.deepEqual(await bl.remove("orphan"), { done: 1 });
+  assert.deepEqual(sab.state.queue.map((s) => s.nzo_id), ["n1", "n2", "n3"]);
+  assert.equal(bl.summary().counts.orphan, 0, "the jobs an app has are no orphans any more");
+});
