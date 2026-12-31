@@ -141,6 +141,7 @@ test("reject mode refuses a mismatch (the app sees it failed) and waits for the 
   assert.equal(hist.history.slots.find((s) => s.nzo_id === bad).status, "Failed");
   assert.equal(g.store.get(unknown).state, "held");
   assert.equal(g.store.get(unknown).reason, "Waiting for the name check");
+  g.engine.nameTryGapMs = 0; // as if the passes were further apart
   await g.engine.tick();
   await g.engine.tick(); // third try: Radarr never had it (a Prowlarr grab), so it goes unchecked
   assert.equal(g.store.get(unknown).name_check, "none");
@@ -323,4 +324,29 @@ test("0.7.1: SIZE_CHECK refuses an NZB holding under half the size the indexer l
   assert.equal(g.store.get(small).state, "rejected");
   assert.match(g.store.get(small).reason, /Size: the NZB holds 1\.50 GB of the 4\.00 GB the indexer listed/);
   assert.equal(g.store.get(fine).name_check, "ok");
+});
+
+test("reject mode: a burst of passes does not use up the name tries, and passes that overlap share one lookup", async (t) => {
+  const fake = await startFakeSab();
+  const g = await boot(fake, { NAME_CHECK: "reject" });
+  t.after(async () => { await g.close(); await fake.close(); });
+  const id = await g.add("Primer.2004.1080p.BluRay");
+  let lookups = 0;
+  let known = null;
+  g.engine.fetchFn = async () => {
+    lookups++;
+    await new Promise((r) => setTimeout(r, 20));
+    return { ok: true, status: 200, json: async () => ({ records: known ? [{ eventType: "grabbed", downloadId: id, movieId: 1, movie: known }] : [] }) };
+  };
+  // Every held add schedules a pass of its own: they come together, and one after the other.
+  await Promise.all([g.engine.tick(), g.engine.tick(), g.engine.tick()]);
+  assert.equal(lookups, 1, "one pass at a time");
+  for (let i = 0; i < 4; i++) await g.engine.tick();
+  assert.equal(g.store.get(id).state, "held", "not let go unchecked within seconds");
+  assert.equal(g.store.get(id).name_tries, 1);
+  // The app has written its record by now: found at the next pass, without waiting for the next counted try.
+  known = { title: "50 First Dates", year: 2004 };
+  await g.engine.tick();
+  assert.equal(g.store.get(id).state, "rejected");
+  assert.equal(fake.state.adds.length, 0);
 });

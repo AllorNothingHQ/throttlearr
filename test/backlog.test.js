@@ -164,3 +164,62 @@ test("BACKLOG_AUTO=safe: in the 04:00 hour, once: scan, then remove the safe kin
   cfg.backlogAuto = "off";
   assert.equal(await bl.autoClean(new Date(2026, 11, 6, 4, 10)), null);
 });
+
+const sonarr = { name: "sonarr", url: "http://sonarr.test", key: "sk", api: "http://sonarr.test/api/v3" };
+const show = { id: 9, title: "Fargo", originalLanguage: { name: "English" } };
+/** Sonarr's queue has one item per episode, so a season pack is several items with the same download id. */
+const episodes = (downloadId, title, eps) => eps.map((e) => ({ id: e === null ? 999 : Number(`${downloadId.slice(1)}${e}`), downloadId: downloadId.toUpperCase(), title, seriesId: 9, ...(e === null ? {} : { episodeId: e }), series: show, episode: { hasFile: false }, languages: [{ name: "English" }] }));
+const tvSlot = (...a) => ({ ...slot(...a), cat: "tv" });
+const dupes = (slots, items) => judgeBacklog(slots, [{ app: sonarr, items }]).jobs.duplicate.map((j) => j.nzo);
+
+test("judgeBacklog: a season pack is a duplicate only when every one of its episodes is in a kept job", () => {
+  const pack = (id, eps) => episodes(id, "Fargo.S01.1080p", eps);
+  const ep = (id, e) => episodes(id, `Fargo.S01E0${e}.1080p`, [e]);
+  // One episode further along, and earlier in the queue: the pack holds two episodes nobody else has.
+  assert.deepEqual(dupes([tvSlot("n1", "Fargo.S01E01.1080p", "60"), tvSlot("n2", "Fargo.S01.1080p", "5")], [...ep("n1", 1), ...pack("n2", [1, 2, 3])]), []);
+  assert.deepEqual(dupes([tvSlot("n1", "Fargo.S01E01.1080p"), tvSlot("n2", "Fargo.S01.1080p")], [...ep("n1", 1), ...pack("n2", [1, 2, 3])]), []);
+  // The pack is kept, so the single episode behind it is the duplicate.
+  assert.deepEqual(dupes([tvSlot("n2", "Fargo.S01.1080p", "5"), tvSlot("n1", "Fargo.S01E01.1080p")], [...ep("n1", 1), ...pack("n2", [1, 2, 3])]), ["n1"]);
+  // Two copies of one pack: one goes. Every episode in kept jobs of their own: the pack goes.
+  assert.deepEqual(dupes([tvSlot("n2", "Fargo.S01.1080p"), tvSlot("n3", "Fargo.S01.720p", "10")], [...pack("n2", [1, 2]), ...pack("n3", [1, 2])]), ["n2"]);
+  assert.deepEqual(dupes([tvSlot("n1", "Fargo.S01E01.1080p", "9"), tvSlot("n4", "Fargo.S01E02.1080p", "9"), tvSlot("n2", "Fargo.S01.1080p")], [...ep("n1", 1), ...ep("n4", 2), ...pack("n2", [1, 2])]), ["n2"]);
+  // Packs that overlap in part are both kept: a covered episode never counts for the others.
+  assert.deepEqual(dupes([tvSlot("n2", "Fargo.S01.1080p"), tvSlot("n3", "Fargo.S01.720p")], [...pack("n2", [1, 2]), ...pack("n3", [2, 3])]), []);
+  // An item the app does not link to an episode: what else is in the pack is not known, so it is kept.
+  assert.deepEqual(dupes([tvSlot("n1", "Fargo.S01E01.1080p", "60"), tvSlot("n2", "Fargo.S01.1080p")], [...ep("n1", 1), ...pack("n2", [1, null])]), []);
+});
+
+test("BACKLOG_AUTO=safe: the nightly cleanup keeps a season pack that shares one episode with another job", async (t) => {
+  const sab = await startFakeSab();
+  const store = new Store(mkdtempSync(join(tmpdir(), "thr-bl4-")));
+  t.after(async () => { store.close(); await sab.close(); });
+  sab.state.queue.push({ ...tvSlot("n1", "Fargo.S01E01.1080p", "60"), mbleft: "400" }, { ...tvSlot("n2", "Fargo.S01.1080p"), mbleft: "1000" });
+  const items = [...episodes("n1", "Fargo.S01E01.1080p", [1]), ...episodes("n2", "Fargo.S01.1080p", [1, 2, 3])];
+  const fetchFn = async (url, opts = {}) => ({ ok: true, status: 200, json: async () => (opts.method === "DELETE" ? null : { totalRecords: items.length, records: items }) });
+  const bl = new Backlog({ cfg: { languageCheck: true, backlogAuto: "safe" }, store, upstream: new Upstream({ url: sab.url, apiKey: sab.apiKey }), apps: () => [sonarr], fetchFn });
+  assert.deepEqual(await bl.autoClean(new Date(2026, 11, 5, 4, 10)), {});
+  assert.deepEqual(sab.state.queue.map((s) => s.nzo_id), ["n1", "n2"]);
+});
+
+test("Backlog remove orphan: a job an app lists by now is kept; an app that does not answer stops the removal", async (t) => {
+  const sab = await startFakeSab();
+  const store = new Store(mkdtempSync(join(tmpdir(), "thr-bl5-")));
+  t.after(async () => { store.close(); await sab.close(); });
+  for (const [n, name] of [["n1", "Heat.1995.1080p"], ["n2", "Just.Grabbed.2001"], ["n3", "Throttled.2002"], ["n5", "Lost.Job.2001"]]) sab.state.queue.push({ ...slot(n, name), mbleft: "1000" });
+  store.insert({ id: "thr_x", kind: "url", url: "http://x", name: "Throttled.2002", cat: "movies", priority: 0, size: null, state: "held" });
+  store.transition("thr_x", "held", "released", { upstream_id: "n3", in_client: 1 }); // the app knows it by Throttlearr's id
+  const items = [qi(11, "n1", "Heat.1995.1080p", movie(1, "Heat", 1995))];
+  let down = false;
+  const fetchFn = async () => (down ? { ok: false, status: 503 } : { ok: true, status: 200, json: async () => ({ totalRecords: items.length, records: items }) });
+  const bl = new Backlog({ cfg: {}, store, upstream: new Upstream({ url: sab.url, apiKey: sab.apiKey }), apps: () => [radarr], fetchFn });
+  await bl.scan();
+  assert.equal(bl.summary().counts.orphan, 3, "the app is slow to list its new grabs");
+  down = true;
+  await assert.rejects(bl.remove("orphan"), /503/);
+  assert.equal(sab.state.queue.length, 4, "nothing deleted without a fresh look");
+  down = false;
+  items.push(qi(12, "n2", "Just.Grabbed.2001", movie(2, "Just Grabbed", 2001)), qi(13, "thr_x", "Throttled.2002", movie(3, "Throttled", 2002)));
+  assert.deepEqual(await bl.remove("orphan"), { done: 1 });
+  assert.deepEqual(sab.state.queue.map((s) => s.nzo_id), ["n1", "n2", "n3"]);
+  assert.equal(bl.summary().counts.orphan, 0, "the jobs an app has are no orphans any more");
+});

@@ -13,7 +13,8 @@ const HOUR = 3_600_000;
 const CHECK_SOON_MS = 5_000; // a grab held for the name check is looked up this soon (the app has written its record)
 const MEASURE_CACHE_MS = 5_000; // a burst of grabs (a season search) reuses one reading of the client
 const PAUSED_PAGE = "1000";
-const NAME_TRIES = 3; // lookups (one per tick) before a grab the app has no record of is let go unchecked
+const NAME_TRIES = 3; // counted lookups before a grab the app has no record of is let go unchecked
+const NAME_TRY_GAP_MS = 10_000; // a lookup sooner than this after the last counted one is not counted
 const NAME_BATCH = 25; // lookups per tick at most
 const NAME_TIMEOUT_MS = 5_000;
 const ARTICLE_TRIES = 3; // news server errors before a job is let go unchecked
@@ -67,6 +68,9 @@ export class Engine {
     // Counted since start (Prometheus copes with the reset on restart).
     this.counters = { sent: 0, released: 0, rejected: 0, expired: 0, duplicates: 0, urlFetched: 0, urlFetchFailed: 0, nameMismatch: 0, replaced: 0, mediaRefused: 0, mediaWarned: 0, mediaSkipped: 0 };
     this.heldAlerted = false;
+    this.checking = null; // the name check pass that is running, if any
+    this.nameTryGapMs = NAME_TRY_GAP_MS;
+    this.nameTriedAt = new Map(); // job id -> when its last name try was counted
     this.chain = Promise.resolve();
     this.last = { ok: null, error: null, active: 0, bytesLeft: null, paused: false, at: 0 };
     this.timer = null;
@@ -504,14 +508,23 @@ export class Engine {
    * Name check: look up each new held job in Radarr's history (by the id Throttlearr gave it) and compare the release
    * name with the movie. Runs outside the queue lock and never blocks a release on an error: a failed lookup only
    * counts as a try. Jobs sent straight to the client are not held, so they are not checked.
+   * One pass at a time, and tries are counted some time apart: every held add asks for a pass of its own, so a burst of
+   * adds would otherwise use up the tries of a job before its app has written the record.
    */
-  async checkNames() {
+  checkNames() {
+    this.checking ??= this.#checkNames().finally(() => { this.checking = null; });
+    return this.checking;
+  }
+
+  async #checkNames() {
     const cfg = this.cfg;
     const apps = appsFromConfig(cfg);
     if (cfg.nameCheck === "off" || !apps.length) return;
     // In reject mode, jobs only warned about earlier (the mode was warn then) are checked again, so they are refused.
     const again = (j) => cfg.nameCheck === "reject" && j.name_check?.startsWith("warn");
-    const todo = this.store.inState("held").filter((j) => j.replace !== "pending" && ((j.name_check === null && j.name_tries < NAME_TRIES) || again(j))).slice(0, NAME_BATCH);
+    const held = this.store.inState("held");
+    for (const id of this.nameTriedAt.keys()) if (!held.some((j) => j.id === id)) this.nameTriedAt.delete(id);
+    const todo = held.filter((j) => j.replace !== "pending" && ((j.name_check === null && j.name_tries < NAME_TRIES) || again(j))).slice(0, NAME_BATCH);
     for (const j of todo) {
       const found = await findGrab(apps, j.id, { fetchFn: this.fetchFn, log: this.log, timeoutMs: NAME_TIMEOUT_MS });
       const grab = found?.records[0] ?? null; // music (Lidarr) has no target: it passes at once
@@ -519,6 +532,8 @@ export class Engine {
       // cannot be judged: it counts as a try, so it never passes unchecked.
       const bare = grab && ((grab.movieId && !grab.movie) || ((grab.seriesId || grab.episodeId) && !grab.series && !grab.episode));
       if (!grab || bare) {
+        if (Date.now() - (this.nameTriedAt.get(j.id) ?? 0) < this.nameTryGapMs) continue;
+        this.nameTriedAt.set(j.id, Date.now());
         const tries = j.name_tries + 1;
         this.store.update(j.id, { name_tries: tries, ...(tries >= NAME_TRIES ? { name_check: "none" } : {}) });
         continue;

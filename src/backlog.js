@@ -6,7 +6,8 @@
 //   language   the language check refuses it: no English and not the original language (as for new grabs).
 //   badName    the name check refuses it: the name is for another title or year. Look before removing: a title in
 //              another language (with the right year) can be the same film.
-//   duplicate  another job in SABnzbd is for the same movie or episode; the one furthest along (then the oldest) is kept.
+//   duplicate  other jobs in SABnzbd are for the same movie or episode; the one furthest along (then the oldest) is kept.
+//              A season pack is one only when every one of its episodes is in a job that is kept.
 //   haveFile   the app already has a file for it. May be an upgrade the app wants: look before removing.
 import { appQueue, removeFromQueue } from "./apps.js";
 import { judgeRelease, targetFromRecord } from "./namecheck.js";
@@ -77,20 +78,21 @@ export function judgeBacklog(slots, queues, { language = true, ownIds = new Map(
       jobs.missing.push(row(s, { ...base, reason: `${Math.round(missing)} of ${Math.round(mb)} MB missing on the news servers` }));
       continue;
     }
-    live.push({ s, i, base, keys: [...new Set(t.items.flatMap(targetKeys))], have: t.items.every(hasFile), title: q.movie?.title ?? q.series?.title ?? "" });
+    // An item with no movie or episode: what the job holds is not fully known, so it is never called a duplicate.
+    const known = t.items.every((x) => targetKeys(x).length > 0);
+    live.push({ s, i, base, known, keys: [...new Set(t.items.flatMap(targetKeys))].map((k) => `${t.app.name}:${k}`), have: t.items.every(hasFile), title: q.movie?.title ?? q.series?.title ?? "" });
   }
-  // Duplicates: per movie or episode, keep the job furthest along, then the one first in SABnzbd's queue.
-  const byKey = new Map();
-  for (const j of live) for (const k of j.keys) byKey.set(`${j.base.app}:${k}`, [...(byKey.get(`${j.base.app}:${k}`) ?? []), j]);
-  const dup = new Map();
-  for (const group of byKey.values()) {
-    if (group.length < 2) continue;
-    const keep = [...group].sort((a, b) => (Number(b.s.percentage) || 0) - (Number(a.s.percentage) || 0) || a.i - b.i)[0];
-    for (const j of group) if (j !== keep && !dup.has(j)) dup.set(j, keep);
+  // Duplicates: go through the jobs furthest along first, then in SABnzbd's queue order. A job is a duplicate only when
+  // the jobs kept so far hold everything it holds, so removing it never loses an episode.
+  const keptFor = new Map(); // movie or episode -> the kept job that has it
+  const dup = new Map(); // duplicate -> the kept jobs that replace it
+  for (const j of [...live].sort((a, b) => (Number(b.s.percentage) || 0) - (Number(a.s.percentage) || 0) || a.i - b.i)) {
+    if (j.known && j.keys.every((k) => keptFor.has(k))) dup.set(j, [...new Set(j.keys.map((k) => keptFor.get(k)))]);
+    else for (const k of j.keys) if (!keptFor.has(k)) keptFor.set(k, j);
   }
   for (const j of live) {
     const keep = dup.get(j);
-    if (keep) jobs.duplicate.push(row(j.s, { ...j.base, reason: `Same ${j.title || "item"} as ${keep.s.filename}` }));
+    if (keep) jobs.duplicate.push(row(j.s, { ...j.base, reason: `Same ${j.title || "item"} as ${keep[0].s.filename}${keep.length > 1 ? ` and ${keep.length - 1} more` : ""}` }));
     else if (j.have) jobs.haveFile.push(row(j.s, { ...j.base, reason: `${j.base.app} already has a file (may be an upgrade)` }));
   }
   const counts = {};
@@ -186,7 +188,8 @@ export class Backlog {
    * Remove every job of one kind from the last scan. Jobs the apps track are removed through the app (so it forgets
    * them too): bad names are blocklisted, the rest are not (a duplicate or an upgrade is not a bad release). No new
    * search is started: thousands at once would flood the indexers; the apps' own searches pick the items up later.
-   * Orphans are deleted in SABnzbd directly (no app knows them).
+   * Orphans are deleted in SABnzbd directly (no app knows them), after another look at the apps' queues: an app can be
+   * slow to list a job it just grabbed.
    */
   async remove(kind) {
     if (!KINDS.includes(kind)) throw new Error("unknown kind");
@@ -194,12 +197,17 @@ export class Backlog {
     const s = this.last();
     if (!s || s.error) throw new Error("scan first");
     if (Date.now() - s.at > STALE_MS) throw new Error("the last scan is more than 2 hours old: scan again first");
-    const list = s.jobs[kind];
+    let list = s.jobs[kind];
     this.removing = kind;
     const gone = new Set(); // nzo ids removed, counted per batch the client or app confirmed
     let error = null;
     try {
+      const appIdOf = new Map(this.store.inClient().map((r) => [r.upstream_id, r.id]));
+      const appId = (j) => String(appIdOf.get(j.nzo) ?? j.nzo).toLowerCase(); // the id the app knows the job by
       if (kind === "orphan") {
+        const tracked = new Set();
+        for (const app of this.apps()) for (const x of await appQueue(app, { fetchFn: this.fetchFn })) tracked.add(String(x.downloadId ?? "").toLowerCase());
+        list = list.filter((j) => !tracked.has(appId(j)));
         for (let i = 0; i < list.length; i += 100) {
           const part = list.slice(i, i + 100);
           await this.upstream.call({ mode: "queue", name: "delete", value: part.map((j) => j.nzo).join(","), del_files: "1" }, { timeoutMs: SAB_DELETE_TIMEOUT_MS });
@@ -211,7 +219,6 @@ export class Backlog {
         // a queue of thousands made the app fail the whole batch.
         // The app's queue ids change as it refreshes, so they are read again now, by download id.
         const apps = new Map(this.apps().map((a) => [a.name, a]));
-        const appIdOf = new Map(this.store.inClient().map((r) => [r.upstream_id, r.id]));
         const byApp = new Map();
         for (const j of list) byApp.set(j.app, [...(byApp.get(j.app) ?? []), j]);
         for (const [name, jobs] of byApp) {
@@ -226,7 +233,7 @@ export class Backlog {
           const opts = { fetchFn: this.fetchFn, removeFromClient: false, blocklist: kind === "badName" || kind === "language" || kind === "missing", skipRedownload: kind !== "missing" };
           for (let i = 0; i < jobs.length; i += REMOVE_BATCH) {
             const part = jobs.slice(i, i + REMOVE_BATCH);
-            const ids = part.flatMap((j) => fresh.get(String(appIdOf.get(j.nzo) ?? j.nzo).toLowerCase()) ?? []);
+            const ids = part.flatMap((j) => fresh.get(appId(j)) ?? []);
             if (ids.length) {
               try {
                 await removeFromQueue(app, ids, opts);

@@ -9,7 +9,13 @@ import { MediaCheck } from "./mediacheck.js";
 const PRIORITY_TEXT = { "-100": "Default", "-2": "Paused", "-1": "Low", "0": "Normal", "1": "High", "2": "Force" };
 const mb = (b) => ((b ?? 0) / 1e6).toFixed(2);
 const human = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${(b / 1e6).toFixed(1)} MB`);
-const PASS_MODES = new Set(["version", "get_cats", "get_config", "fullstatus", "qstatus", "auth", "server_stats", "get_scripts"]);
+const PASS_MODES = new Set(["version", "get_cats", "fullstatus", "qstatus", "auth", "server_stats", "get_scripts"]);
+// What Sonarr, Radarr and Lidarr read from mode=get_config (SabnzbdConfigMisc in their source). Only these are handed
+// out: SABnzbd's answer also holds its own API keys, and the logins of its news servers and feeds.
+const CONFIG_MISC = [
+  "complete_dir", "tv_categories", "enable_tv_sorting", "movie_categories", "enable_movie_sorting", "date_categories", "enable_date_sorting",
+  "pre_check", "history_retention", "history_retention_option", "history_retention_number",
+];
 const json = (obj, status = 200) => ({ status, type: "application/json", body: Buffer.from(JSON.stringify(obj)) });
 // A delete in a queue of thousands of jobs can take SABnzbd a minute; the apps wait about 100 s for an answer.
 const DELETE_TIMEOUT_MS = 90_000;
@@ -86,6 +92,21 @@ export function createSabHandler({ engine, store, upstream, cfg, getApiKey }) {
     const search = q.search ? String(q.search).toLowerCase() : null;
     return (j) => (!cat || cat === "*" || String(j.cat ?? "*") === cat) && (!ids || ids.has(j.id)) && (!search || j.name.toLowerCase().includes(search));
   };
+
+  /** mode=get_config, always as JSON and always the whole config: only the settings the apps read are passed on. */
+  async function config() {
+    const r = await upstream.raw({ mode: "get_config" });
+    let answer;
+    try {
+      answer = JSON.parse(r.body.toString("utf8"));
+    } catch {
+      throw new Error(`its config answer (HTTP ${r.status}) is not JSON`); // never the answer itself: it may hold the keys
+    }
+    if (!answer?.config) return json({ status: false, error: answer?.error ?? "The download client gave no config" });
+    const c = answer.config;
+    const misc = Object.fromEntries(CONFIG_MISC.filter((k) => c.misc?.[k] !== undefined).map((k) => [k, c.misc[k]]));
+    return json({ config: { misc, categories: c.categories ?? [], servers: [], sorters: c.sorters ?? [] } });
+  }
 
   async function queue(q) {
     // Pass the app's own paging through: Sonarr and Radarr ask for the whole queue (limit=0), and a cap here would
@@ -233,6 +254,8 @@ export function createSabHandler({ engine, store, upstream, cfg, getApiKey }) {
           return q.name ? await queueAction(q) : await queue(q);
         case "history":
           return q.name ? await historyAction(q) : await history(q);
+        case "get_config":
+          return await config();
         case "retry":
           return await retry(q, nzb);
         default: {
