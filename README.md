@@ -145,7 +145,7 @@ Throttlearr, and sorts out the ones not worth downloading:
 - **No English or original language**: the language check refuses it.
 - **Name is for another title or year**: the name check refuses it. Look first: a title in another language can be the same film.
 - **Missing articles**: started, but 10% or more of it is gone from the news servers, so it cannot finish.
-- **Same movie or episode as another job**: the job furthest along is kept.
+- **Same movie or episode as another job**: the job furthest along is kept. A season pack is listed only when every one of its episodes is in a job that is kept.
 - **App already has a file**: may be an upgrade the app wants.
 
 The scan changes nothing. Each kind is removed only when you press its button: through the app (so it forgets it
