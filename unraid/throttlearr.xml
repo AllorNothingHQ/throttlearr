@@ -32,6 +32,9 @@ Version 0.1 supports SABnzbd as the download client (usenet). qBittorrent / rdt-
   <Requires>A running SABnzbd, and its API key (SABnzbd, Config, General). Point Sonarr/Radarr at Throttlearr instead of SABnzbd after you install it.</Requires>
   <Date>2026-12-31</Date>
   <Changes>
+### 2026-12-31 (0.17.6)
+- The media check works with NZBGet.
+- The article check no longer uses up its tries in a burst while the news server is down.
 ### 2026-12-31 (0.17.5)
 - Backlog cleanup keeps a season pack unless every episode in it is in another job that is kept. Before, a whole pack could be removed as a duplicate. Run a new backlog scan after the update.
 - The download client's own keys and logins are no longer handed out in get_config.

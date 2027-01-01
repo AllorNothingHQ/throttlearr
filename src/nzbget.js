@@ -165,6 +165,7 @@ export class NzbgetUpstream {
       if (list.length) await this.rpc("editqueue", [params.del_files === "1" ? "HistoryFinalDelete" : "HistoryDelete", "", list]);
       return { status: true };
     }
+    if (params.mode === "get_config") return this.#rawBody(params); // the media check asks for the download folder
     throw Object.assign(new Error(`not supported with NZBGet: ${params.mode}`), { sabError: "not supported" });
   }
 

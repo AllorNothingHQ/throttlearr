@@ -18,6 +18,7 @@ const NAME_TRY_GAP_MS = 10_000; // a lookup sooner than this after the last coun
 const NAME_BATCH = 25; // lookups per tick at most
 const NAME_TIMEOUT_MS = 5_000;
 const ARTICLE_TRIES = 3; // news server errors before a job is let go unchecked
+const ARTICLE_TRY_GAP_MS = 10_000; // a job is not tried again sooner than this after a news server error
 const ARTICLE_BATCH = 10; // jobs per tick at most
 const REPLACE_TRIES = 5; // app lookups (one per tick) before a refused grab no app knows is just reported failed
 const REPLACE_PER_DAY = 3; // replacements per movie / episode / season / album a day, so a bad search cannot loop
@@ -70,6 +71,8 @@ export class Engine {
     this.heldAlerted = false;
     this.checking = null; // the name check pass that is running, if any
     this.nameTryGapMs = NAME_TRY_GAP_MS;
+    this.articleTriedAt = new Map(); // job id -> time of its last news server error
+    this.articleTryGapMs = ARTICLE_TRY_GAP_MS;
     this.nameTriedAt = new Map(); // job id -> when its last name try was counted
     this.chain = Promise.resolve();
     this.last = { ok: null, error: null, active: 0, bytesLeft: null, paused: false, at: 0 };
@@ -563,16 +566,25 @@ export class Engine {
   /**
    * ARTICLE_CHECK: look up a sample of each held NZB's posts on the news server (one connection for the pass).
    * reject: a release whose sample is mostly gone is refused (the app grabs another); warn: noted only.
+   * One pass at a time, and tries some time apart, for the same reason as in checkNames.
    */
-  async checkArticles() {
+  checkArticles() {
+    this.checkingArticles ??= this.#checkArticles().finally(() => { this.checkingArticles = null; });
+    return this.checkingArticles;
+  }
+
+  async #checkArticles() {
     const cfg = this.cfg;
     if (cfg.articleCheck === "off" || !cfg.nntpHost) return;
-    const todo = this.store
-      .inState("held")
+    const held = this.store.inState("held");
+    for (const id of this.articleTriedAt.keys()) if (!held.some((j) => j.id === id)) this.articleTriedAt.delete(id);
+    const todo = held
+      .filter((j) => Date.now() - (this.articleTriedAt.get(j.id) ?? 0) >= this.articleTryGapMs)
       .filter((j) => j.replace !== "pending" && j.kind === "file" && j.article_check === null && j.article_tries < ARTICLE_TRIES)
       .slice(0, ARTICLE_BATCH);
     if (!todo.length) return;
     const failed = (j, err) => {
+      this.articleTriedAt.set(j.id, Date.now());
       const tries = j.article_tries + 1;
       this.store.update(j.id, { article_tries: tries, ...(tries >= ARTICLE_TRIES ? { article_check: `none: ${err.message}` } : {}) });
     };

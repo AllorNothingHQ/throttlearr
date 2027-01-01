@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
 import { Store } from "../src/store.js";
 import { Upstream } from "../src/upstream.js";
+import { NzbgetUpstream } from "../src/nzbget.js";
 import { Engine } from "../src/engine.js";
 import { createServer } from "../src/server.js";
 import { judgeMedia, localPath, findVideos, trackLanguage, HOLD_MS } from "../src/mediacheck.js";
@@ -242,4 +243,16 @@ test("the setting changes on the web page, and only to off, warn or reject", asy
   assert.equal((await t.slot()).status, "Completed");
   assert.equal(t.probed.length, 0);
   await t.close();
+});
+
+test("with NZBGet the download folder comes from its config, so the check runs", async (t) => {
+  const g = await boot({ MEDIA_CHECK: "warn" });
+  t.after(() => g.close());
+  const nz = new NzbgetUpstream({ url: "http://unused", user: "u", password: "p" });
+  nz.rpc = async (method) => { assert.equal(method, "config"); return [{ Name: "DestDir", Value: "/downloads/complete" }]; };
+  g.server.media.upstream = nz;
+  await g.download("Show.S01E01", { "e.mkv": ["ara"] });
+  await g.slot();
+  await g.server.media.idle();
+  assert.equal(g.probed.length, 1, "the file was probed");
 });
