@@ -119,10 +119,31 @@ test("ARTICLE_CHECK: a news server that cannot be reached lets jobs go after 3 t
   const store = new Store(dir);
   const engine = new Engine({ cfg, store, upstream: new Upstream({ url: cfg.upstreamUrl, apiKey: cfg.upstreamKey }) });
   t.after(async () => { engine.stop(); store.close(); await sab.close(); });
+  engine.articleTryGapMs = 0;
   await engine.add({ name: "Some.Movie.2020", cat: "movies", priority: 0 }, { nzb: nzbWith("Some.Movie.2020", ["x1@x", "x2@x"]) });
   await engine.tick();
   await engine.tick();
   assert.equal(sab.state.queue.length, 0);
   await engine.tick();
   assert.equal(sab.state.queue.length, 1, "sent unchecked after 3 failed tries");
+});
+
+test("ARTICLE_CHECK=reject: a burst of passes does not use up the tries, and passes that overlap share one connection", async (t) => {
+  const ids = Array.from({ length: 20 }, (_, i) => `b${i}@x`);
+  const srv = await startFakeNntp({ have: new Set(ids) });
+  const sab = await startFakeSab();
+  const dir = mkdtempSync(join(tmpdir(), "thr-art3-"));
+  const cfg = loadConfig({ UPSTREAM_URL: sab.url, UPSTREAM_API_KEY: sab.apiKey, API_KEY: "front", CONFIG_DIR: dir, TICK_SECONDS: "3600", MAX_ACTIVE: "5", ARTICLE_CHECK: "reject", NNTP_HOST: "127.0.0.1", NNTP_PORT: "1", NNTP_SSL: "off", NNTP_USER: "u", NNTP_PASSWORD: "p" });
+  const store = new Store(dir);
+  const engine = new Engine({ cfg, store, upstream: new Upstream({ url: cfg.upstreamUrl, apiKey: cfg.upstreamKey }) });
+  t.after(async () => { engine.stop(); store.close(); await sab.close(); await srv.close(); });
+  const added = await engine.add({ name: "Burst.Movie.2020", cat: "movies", priority: 0 }, { nzb: nzbWith("Burst.Movie.2020", ids) });
+  for (let i = 0; i < 4; i++) await engine.tick();
+  assert.equal(store.get(added.nzo_ids[0]).article_tries, 1, "counted once within the gap");
+  assert.equal(sab.state.queue.length, 0, "still waits for its check");
+  cfg.nntpPort = srv.port; // the news server is back
+  engine.articleTryGapMs = 0;
+  await Promise.all([engine.checkArticles(), engine.checkArticles(), engine.checkArticles()]);
+  assert.equal(srv.state.connections, 1);
+  assert.match(store.get(added.nzo_ids[0]).article_check, /^ok/);
 });
